@@ -2697,9 +2697,15 @@ static int mj_SAP(mjData* d, const mjtNum* aamm, const mjtByte* active, int n, i
     while (j + 4 <= cnt) {
       int exp_mask = f4_movemask(f4_cmplt(f4_load(act_xmax+j), vx2_min));
       if (exp_mask) {
-        int k = j + mju_ctz64((uint64_t)exp_mask);
-        cnt--;
-        sapSwapRemove(act_xmax, act_ymin, act_ymax, act_zmin, act_zmax, act_id, k, cnt);
+        while (exp_mask) {
+          int bit = (exp_mask & 8) ? 3 : (exp_mask & 4) ? 2 : (exp_mask & 2) ? 1 : 0;
+          exp_mask &= ~(1 << bit);
+          cnt--;
+          sapSwapRemove(act_xmax, act_ymin, act_ymax, act_zmin, act_zmax, act_id, j+bit, cnt);
+          if (cnt < j + 4) {
+            break;
+          }
+        }
         continue;
       }
 
