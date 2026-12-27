@@ -148,6 +148,25 @@ MJAPI int mju_sqrMatTDSparseCount(int* res_rownnz, int* res_rowadr, int nr,
                                   const int* rownnzT, const int* rowadrT, const int* colindT,
                                   const int* rowsuperT, mjData* d, int flg_upper);
 
+// transpose lower-triangular CSR pattern into strict upper-triangular CSR pattern (skips diagonal)
+void mj_transposeLowerToStrictUpper(int nv, int* res_rownnz, int* res_rowadr, int* res_colind,
+                                    const int* rownnz, const int* rowadr, const int* colind);
+
+// single-pass symbolic M'*M count+capture into caller-provided tmp_j[cap] and batch arrays;
+// returns total nnz and sets *nbatch_out and *had_colsuper_out, or -1 if tmp_j overflows cap
+int mj_sqrMatTDSparseSymbolic1PassCount(
+    int* res_rownnz, int* res_rowadr, int* tmp_j, int cap,
+    int* batch_c, int* batch_ns, int* batch_off, int* nbatch_out, int* had_colsuper_out,
+    int nr, int nc, const int* rownnz, const int* rowadr, const int* colind, const int* rowsuper,
+    const int* rownnzT, const int* rowadrT, const int* colindT, const int* rowsuperT, mjData* d);
+
+// fill lower-triangular res_colind linearly from arrays captured by
+// mj_sqrMatTDSparseSymbolic1PassCount (res_rowadr must already include any M/S shifts)
+void mj_sqrMatTDSparseSymbolic1PassFill(
+    int* res_rownnz, const int* res_rowadr, int* res_colind, int nc,
+    const int* tmp_j, const int* batch_c, const int* batch_ns, const int* batch_off,
+    int nbatch, const int* colsuper);
+
 // symbolic phase for mju_sqrMatTDSparse: compute sparsity pattern of M'*M
 //   if res_colind is NULL: count mode, fill res_rownnz/res_rowadr, return nnz
 //   if res_colind is not NULL: fill mode, write sorted column indices

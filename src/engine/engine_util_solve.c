@@ -734,23 +734,6 @@ static inline int upperStart(const int* colind, int start, int end, int r) {
 }
 
 
-// check if row r-1 has upper-triangle pattern {r} U upper(r)
-static inline int cholUpperMerge(const int* restrict colind, int u_prev, int len_prev,
-                                 int u_cur, int len_cur, int r) {
-  if (len_prev != len_cur + 1 || colind[u_prev] != r) {
-    return 0;
-  }
-  const int* restrict a = colind + u_prev + 1;
-  const int* restrict b = colind + u_cur;
-  for (int k=0; k < len_cur; k++) {
-    if (a[k] != b[k]) {
-      return 0;
-    }
-  }
-  return 1;
-}
-
-
 // extend chain backward while row r_start-1 has upper pattern {r_start} U upper(r_start);
 // return r_start and write row r_end's upper span [u_out, end_out)
 static int extendUpperChain(const int* restrict rownnz, const int* restrict rowadr,
@@ -763,15 +746,28 @@ static int extendUpperChain(const int* restrict rownnz, const int* restrict rowa
   int r_start = r_end;
   while (r_start > 0) {
     int r_prev = r_start - 1;
-    int end_p = rowadr[r_prev] + rownnz[r_prev];
-    int u_p = upperStart(colind, rowadr[r_prev], end_p, r_prev);
-    int len_p = end_p - u_p;
-    if (!cholUpperMerge(colind, u_p, len_p, u_cur, len_cur, r_start)) {
+    int row_p = rowadr[r_prev];
+    int end_p = row_p + rownnz[r_prev];
+    // colind is strictly increasing, so {r_start} U upper(r_start) must start here
+    int u_p = end_p - (len_cur + 1);
+    if (u_p < row_p || colind[u_p] != r_start) {
+      break;
+    }
+    const int* restrict a = colind + u_p + 1;
+    const int* restrict b = colind + u_cur;
+    int match = 1;
+    for (int k=0; k < len_cur; k++) {
+      if (a[k] != b[k]) {
+        match = 0;
+        break;
+      }
+    }
+    if (!match) {
       break;
     }
     r_start = r_prev;
     u_cur = u_p;
-    len_cur = len_p;
+    len_cur++;
   }
 
   *u_out = u_end;
@@ -1024,6 +1020,261 @@ int mju_cholFactorSymbolic(int* restrict L_colind, int* restrict L_rownnz, int* 
   }
 
   return 0;
+}
+
+
+// extend chain backward on strict upper-triangular input where all entries are > r
+static inline int extendStrictUpperChain(const int* restrict rownnz, const int* restrict rowadr,
+                                         const int* restrict colind, int r_end,
+                                         int* u_out, int* end_out) {
+  int u_end = rowadr[r_end];
+  int end_r = u_end + rownnz[r_end];
+  int u_cur = u_end;
+  int len_cur = rownnz[r_end];
+
+  int r_start = r_end;
+  while (r_start > 0) {
+    int r_prev = r_start - 1;
+    if (rownnz[r_prev] != len_cur + 1) {
+      break;
+    }
+    int u_p = rowadr[r_prev];
+    if (colind[u_p] != r_start) {
+      break;
+    }
+    const int* restrict a = colind + u_p + 1;
+    const int* restrict b = colind + u_cur;
+    int match = 1;
+    for (int k=0; k < len_cur; k++) {
+      if (a[k] != b[k]) {
+        match = 0;
+        break;
+      }
+    }
+    if (!match) {
+      break;
+    }
+    r_start = r_prev;
+    u_cur = u_p;
+    len_cur++;
+  }
+
+  *u_out = u_end;
+  *end_out = end_r;
+  return r_start;
+}
+
+
+// single-pass symbolic reverse-Cholesky count+capture from strict upper-triangular CSR pattern;
+// returns total L nnz and sets *nchain_out, or -1 if tmp_i overflows cap
+int mj_cholFactorSymbolic1PassCount(
+    int* restrict L_rownnz, int* restrict L_rowadr,
+    int* restrict LT_rownnz, int* restrict LT_rowadr,
+    int* restrict tmp_i, int cap,
+    int* restrict chain_rstart, int* restrict chain_rend, int* restrict chain_off,
+    unsigned char* restrict ov_ok, int* nchain_out,
+    const int* restrict rownnz, const int* restrict rowadr, const int* restrict colind,
+    int n, mjData* d) {
+  if (n <= 0) {
+    *nchain_out = 0;
+    return 0;
+  }
+
+  if (d) {
+    mj_markStack(d);
+  }
+  int* restrict scratch = d ? mjSTACKALLOC(d, 2*n, int) : (int*) mju_malloc(sizeof(int)*2*n);
+  int* restrict parent = scratch;
+  int* restrict flag = scratch + n;
+
+  int nchain = 0, w = 0;
+  for (int r_end=n-1; r_end >= 0; ) {
+    int u_end, end_r;
+    int r_start = extendStrictUpperChain(rownnz, rowadr, colind, r_end, &u_end, &end_r);
+    int s = r_end - r_start + 1;
+    int w0 = w;
+
+    for (int a=0; a < s; a++) {
+      int row = r_start + a;
+      L_rownnz[row] = a + 1;
+      flag[row] = r_start;
+      parent[row] = a > 0 ? row - 1 : -1;
+    }
+
+    // forward order preserves exact LT_colind order for cholFactorSupernode batching
+    int overlap = 0;
+    for (int c=u_end; c < end_r; c++) {
+      int i = colind[c];
+      while (flag[i] != r_start) {
+        if (w >= cap) {
+          if (d) {
+            mj_freeStack(d);
+          } else {
+            mju_free(scratch);
+          }
+          return -1;
+        }
+        overlap += (flag[i] == r_end + 1);
+        L_rownnz[i] += s;
+        tmp_i[w++] = i;
+        flag[i] = r_start;
+        int p = parent[i];
+        if (p == -1) {
+          parent[i] = r_end;
+          break;
+        }
+        i = p;
+      }
+    }
+
+    int lt_nnz = 1 + (w - w0);
+    for (int a=0; a < s; a++) {
+      LT_rownnz[r_end-a] = lt_nnz + a;
+    }
+    if (r_end < n - 1) {
+      ov_ok[nchain] = (parent[r_end+1] == r_end && overlap == LT_rownnz[r_end+1]);
+    } else {
+      ov_ok[nchain] = 0;
+    }
+    chain_rstart[nchain] = r_start;
+    chain_rend[nchain] = r_end;
+    chain_off[nchain] = w0;
+    nchain++;
+
+    r_end = r_start - 1;
+  }
+  chain_off[nchain] = w;
+
+  if (d) {
+    mj_freeStack(d);
+  } else {
+    mju_free(scratch);
+  }
+
+  int nnz = L_rownnz[0];
+  L_rowadr[0] = 0;
+  LT_rowadr[0] = 0;
+  for (int r=1; r < n; r++) {
+    L_rowadr[r] = L_rowadr[r-1] + L_rownnz[r-1];
+    LT_rowadr[r] = LT_rowadr[r-1] + LT_rownnz[r-1];
+    nnz += L_rownnz[r];
+  }
+  *nchain_out = nchain;
+  return nnz;
+}
+
+
+// populate L_colind, LT_colind, LT_map, and L_super linearly from arrays captured by
+// mj_cholFactorSymbolic1PassCount (no elimination-tree walk)
+void mj_cholFactorSymbolic1PassFill(
+    int* restrict L_colind, const int* restrict L_rownnz, const int* restrict L_rowadr,
+    int* restrict LT_colind, const int* restrict LT_rownnz, const int* restrict LT_rowadr,
+    int* restrict LT_map, int* restrict L_super,
+    const int* restrict tmp_i, const int* restrict chain_rstart, const int* restrict chain_rend,
+    const int* restrict chain_off, const unsigned char* restrict ov_ok, int nchain,
+    int n, mjData* d) {
+  if (n <= 0) {
+    return;
+  }
+
+  if (d) {
+    mj_markStack(d);
+  }
+  int* restrict cursor = d ? mjSTACKALLOC(d, n, int) : (int*) mju_malloc(sizeof(int)*n);
+
+  for (int ch=0; ch < nchain; ch++) {
+    int r_start = chain_rstart[ch];
+    int r_end = chain_rend[ch];
+    int s = r_end - r_start + 1;
+    int p0 = chain_off[ch], p1 = chain_off[ch+1];
+
+    for (int a=0; a < s; a++) {
+      int row = r_start + a;
+      int diag_idx = L_rowadr[row] + L_rownnz[row] - 1;
+      int* restrict dst = L_colind + diag_idx - a;
+      for (int k=0; k <= a; k++) {
+        dst[k] = r_start + k;
+      }
+      cursor[row] = diag_idx - a - 1;
+    }
+
+    int lt_write = LT_rowadr[r_end];
+    LT_colind[lt_write] = r_end;
+    LT_map[lt_write] = L_rowadr[r_end] + L_rownnz[r_end] - 1;
+    lt_write++;
+
+    if (s == 1) {
+      for (int p=p0; p < p1; p++) {
+        int i = tmp_i[p];
+        int L_idx = cursor[i]--;
+        L_colind[L_idx] = r_end;
+        LT_colind[lt_write] = i;
+        LT_map[lt_write] = L_idx;
+        lt_write++;
+      }
+    } else if (s == 3) {
+      for (int p=p0; p < p1; p++) {
+        int i = tmp_i[p];
+        int L_idx = cursor[i];
+        cursor[i] = L_idx - 3;
+        L_colind[L_idx-2] = r_start;
+        L_colind[L_idx-1] = r_start + 1;
+        L_colind[L_idx]   = r_end;
+        LT_colind[lt_write] = i;
+        LT_map[lt_write] = L_idx;
+        lt_write++;
+      }
+    } else {
+      for (int p=p0; p < p1; p++) {
+        int i = tmp_i[p];
+        int L_idx = cursor[i];
+        cursor[i] = L_idx - s;
+        int* restrict dst = L_colind + L_idx - (s - 1);
+        for (int k=0; k < s; k++) {
+          dst[k] = r_start + k;
+        }
+        LT_colind[lt_write] = i;
+        LT_map[lt_write] = L_idx;
+        lt_write++;
+      }
+    }
+
+    if (r_end < n - 1) {
+      L_super[r_end+1] = (ov_ok[ch] &&
+                          L_rownnz[r_end] == L_rownnz[r_end+1] - 1 &&
+                          LT_rownnz[r_end] == LT_rownnz[r_end+1] + 1);
+    }
+
+    for (int a=1; a < s; a++) {
+      int r = r_end - a;
+      int dst_adr = LT_rowadr[r];
+      int prev_adr = LT_rowadr[r+1];
+      int prev_len = LT_rownnz[r+1];
+      LT_colind[dst_adr] = r;
+      LT_map[dst_adr] = L_rowadr[r] + L_rownnz[r] - 1;
+      int* restrict dst_col = LT_colind + dst_adr + 1;
+      const int* restrict src_col = LT_colind + prev_adr;
+      int* restrict dst_map = LT_map + dst_adr + 1;
+      const int* restrict src_map = LT_map + prev_adr;
+      for (int t=0; t < prev_len; t++) {
+        dst_col[t] = src_col[t];
+        dst_map[t] = src_map[t] - 1;
+      }
+      L_super[r+1] = (L_rownnz[r] == L_rownnz[r+1] - 1);
+    }
+  }
+
+  L_super[0] = 0;
+  for (int r=n-1; r >= 0; r--) {
+    int merge = L_super[r];
+    L_super[r] = 1 + merge + (merge && r > 0 && L_super[r-1]);
+  }
+
+  if (d) {
+    mj_freeStack(d);
+  } else {
+    mju_free(cursor);
+  }
 }
 
 

@@ -355,14 +355,118 @@ void mju_mulMatTVecSparse(mjtNum* res, const mjtNum* mat, const mjtNum* vec, int
 }
 
 
+// dst += src for two ascending sparse rows (bit-exact specialization of mju_combineSparse a=b=1)
+static inline int addRowSparse(mjtNum* dst, const mjtNum* src,
+                               int dst_nnz, int src_nnz,
+                               int* dst_ind, const int* src_ind) {
+  if (!src_nnz) {
+    return dst_nnz;
+  }
+  if (!dst_nnz) {
+    mju_copy(dst, src, src_nnz);
+    mju_copyInt(dst_ind, src_ind, src_nnz);
+    return src_nnz;
+  }
+
+  // single-element fast path (covers diagonal rows of M in H = J'*D*J + M)
+  if (src_nnz == 1) {
+    int c = src_ind[0];
+    int last = dst_ind[dst_nnz - 1];
+    if (c == last) {
+      dst[dst_nnz - 1] += src[0];
+      return dst_nnz;
+    }
+    if (c > last) {
+      dst[dst_nnz] = src[0];
+      dst_ind[dst_nnz] = c;
+      return dst_nnz + 1;
+    }
+  }
+
+  // identical pattern fast path
+  if (dst_nnz == src_nnz && mju_compare(dst_ind, src_ind, dst_nnz)) {
+    mju_addTo(dst, src, dst_nnz);
+    return dst_nnz;
+  }
+
+  // disjoint append fast path
+  if (dst_ind[dst_nnz - 1] < src_ind[0]) {
+    mju_copy(dst + dst_nnz, src, src_nnz);
+    mju_copyInt(dst_ind + dst_nnz, src_ind, src_nnz);
+    return dst_nnz + src_nnz;
+  }
+
+  // single-pass forward add while src matches entries in dst; prefix [0..di) stays finalized
+  int di = 0, si = 0;
+  while (di < dst_nnz && si < src_nnz) {
+    int dadr = dst_ind[di];
+    int sadr = src_ind[si];
+    if (dadr == sadr) {
+      dst[di] += src[si];
+      di++;
+      si++;
+    } else if (dadr < sadr) {
+      di++;
+    } else {
+      break;
+    }
+  }
+
+  // all src entries matched existing dst entries: done in one pass
+  if (si == src_nnz) {
+    return dst_nnz;
+  }
+
+  // append remaining src entries if dst is exhausted
+  if (di == dst_nnz) {
+    int rem = src_nnz - si;
+    mju_copy(dst + dst_nnz, src + si, rem);
+    mju_copyInt(dst_ind + dst_nnz, src_ind + si, rem);
+    return dst_nnz + rem;
+  }
+
+  // count remaining union tail and merge backwards into [di..nnz)
+  int tail = mju_combineSparseCount(dst_nnz - di, src_nnz - si, dst_ind + di, src_ind + si);
+  int nnz = di + tail;
+  int bi = dst_nnz - 1, s = src_nnz - 1, w = nnz - 1;
+  while (bi >= di && s >= si) {
+    int badr = dst_ind[bi];
+    int sadr = src_ind[s];
+    if (badr == sadr) {
+      dst[w] = dst[bi] + src[s];
+      dst_ind[w] = badr;
+      bi--;
+      s--;
+    } else if (badr > sadr) {
+      dst[w] = dst[bi];
+      dst_ind[w] = badr;
+      bi--;
+    } else {
+      dst[w] = src[s];
+      dst_ind[w] = sadr;
+      s--;
+    }
+    w--;
+  }
+  while (s >= si) {
+    dst[w] = src[s];
+    dst_ind[w] = src_ind[s];
+    s--;
+    w--;
+  }
+  return nnz;
+}
+
+
 // add sparse matrix M to sparse destination matrix
 void mju_addToMatSparse(mjtNum* dst, int* rownnz, int* rowadr, int* colind, int nr,
                         const mjtNum* M, const int* M_rownnz, const int* M_rowadr,
                         const int* M_colind) {
   for (int i=0; i < nr; i++) {
-    rownnz[i] = mju_combineSparse(dst + rowadr[i], M + M_rowadr[i], 1, 1,
-                                  rownnz[i], M_rownnz[i], colind + rowadr[i],
-                                  M_colind + M_rowadr[i]);
+    int adr = rowadr[i];
+    int madr = M_rowadr[i];
+    rownnz[i] = addRowSparse(dst + adr, M + madr, rownnz[i], M_rownnz[i],
+                             colind + adr, M_colind + madr);
   }
 }
 
@@ -993,6 +1097,240 @@ void mju_sqrMatTDUncompressedInit(int* res_rowadr, int nc) {
 
 // max number of supernodes handled by column-based matrix squaring functions
 #define mjMAXSUPER 8
+
+// transpose lower-triangular CSR pattern into strict upper-triangular CSR pattern (skips diagonal)
+void mj_transposeLowerToStrictUpper(int nv, int* restrict res_rownnz, int* restrict res_rowadr,
+                                    int* restrict res_colind, const int* restrict rownnz,
+                                    const int* restrict rowadr, const int* restrict colind) {
+  if (nv <= 0) {
+    return;
+  }
+  mju_zeroInt(res_rownnz, nv);
+  for (int r=0; r < nv; r++) {
+    int nnz = rownnz[r];
+    if (!nnz) {
+      continue;
+    }
+    const int* restrict col_r = colind + rowadr[r];
+    int end = (col_r[nnz-1] == r) ? nnz - 1 : nnz;
+    for (int j=0; j < end; j++) {
+      res_rownnz[col_r[j]]++;
+    }
+  }
+  int adr = 0;
+  for (int r=0; r < nv; r++) {
+    res_rowadr[r] = adr;
+    adr += res_rownnz[r];
+  }
+  for (int r=0; r < nv; r++) {
+    int nnz = rownnz[r];
+    if (!nnz) {
+      continue;
+    }
+    const int* restrict col_r = colind + rowadr[r];
+    int end = (col_r[nnz-1] == r) ? nnz - 1 : nnz;
+    for (int j=0; j < end; j++) {
+      res_colind[res_rowadr[col_r[j]]++] = r;
+    }
+  }
+  for (int i=nv-1; i > 0; i--) {
+    res_rowadr[i] = res_rowadr[i-1];
+  }
+  res_rowadr[0] = 0;
+}
+
+
+// single-pass symbolic M'*M count+capture into caller-provided tmp_j[cap] and batch arrays;
+// returns total nnz and sets *nbatch_out and *had_colsuper_out, or -1 if tmp_j overflows cap
+int mj_sqrMatTDSparseSymbolic1PassCount(
+    int* restrict res_rownnz, int* restrict res_rowadr, int* restrict tmp_j, int cap,
+    int* restrict batch_c, int* restrict batch_ns, int* restrict batch_off,
+    int* nbatch_out, int* had_colsuper_out, int nr, int nc,
+    const int* rownnz, const int* rowadr, const int* colind, const int* rowsuper,
+    const int* rownnzT, const int* rowadrT, const int* colindT, const int* rowsuperT, mjData* d) {
+  if (nc <= 0 || nr <= 0) {
+    if (nc > 0) {
+      mju_zeroInt(res_rownnz, nc);
+      mju_zeroInt(res_rowadr, nc);
+    }
+    *nbatch_out = 0;
+    *had_colsuper_out = 0;
+    return 0;
+  }
+
+  mj_markStack(d);
+
+  const int* colnnz = rownnzT;
+  const int* coladr = rowadrT;
+  const int* rowind = colindT;
+  const int* colsuper = rowsuperT;
+
+  if (colsuper) {
+    int any_super = 0;
+    for (int c=0; c < nc; c++) {
+      if (colsuper[c]) {
+        any_super = 1;
+        break;
+      }
+    }
+    if (!any_super) {
+      colsuper = NULL;
+    }
+  }
+
+  const int* colnnzT = rownnz;
+  const int* coladrT = rowadr;
+  const int* rowindT = colind;
+
+  int* restrict marker = mjSTACKALLOC(d, nc, int);
+  mju_zeroInt(marker, nc);
+  int* restrict rowstart = mjSTACKALLOC(d, nr, int);
+  mju_zeroInt(rowstart, nr);
+  mju_zeroInt(res_rownnz, nc);
+
+  int nb = 0, w = 0, ns;
+  for (int c=0; c < nc; c += ns) {
+    int nnz_c = colnnz[c];
+    int adr_c = coladr[c];
+    const int* ind_c = rowind + adr_c;
+    ns = colsuper ? 1 + colsuper[c] : 1;
+    if (!nnz_c) {
+      continue;
+    }
+
+    int tag = c + 1;
+    batch_c[nb] = c;
+    batch_ns[nb] = ns;
+    batch_off[nb] = w;
+    nb++;
+
+    if (!colsuper) {
+      for (int i=0; i < nnz_c; i++) {
+        int r = ind_c[i];
+        int nnzT = colnnzT[r];
+        const int* indT = rowindT + coladrT[r];
+        for (int k=++rowstart[r]; k < nnzT; k++) {
+          int j = indT[k];
+          if (marker[j] != tag) {
+            if (w >= cap) {
+              mj_freeStack(d);
+              return -1;
+            }
+            marker[j] = tag;
+            tmp_j[w++] = j;
+            res_rownnz[j]++;
+          }
+        }
+        if (rowsuper) {
+          i += rowsuper[r];
+        }
+      }
+    } else {
+      for (int i=0; i < nnz_c; i++) {
+        int r = ind_c[i];
+        int nnzT = colnnzT[r];
+        const int* indT = rowindT + coladrT[r];
+        for (int k=(rowstart[r] += ns); k < nnzT; k++) {
+          int j = indT[k];
+          int ns_j = 1 + colsuper[j];
+          if (marker[j] != tag) {
+            if (w >= cap) {
+              mj_freeStack(d);
+              return -1;
+            }
+            marker[j] = tag;
+            tmp_j[w++] = j;
+            for (int t=0; t < ns_j; t++) {
+              res_rownnz[j+t] += ns;
+            }
+          }
+          k += ns_j - 1;
+        }
+        if (rowsuper) {
+          i += rowsuper[r];
+        }
+      }
+    }
+
+    for (int s=0; s < ns; s++) {
+      res_rownnz[c+s] += s + 1;
+    }
+  }
+  batch_off[nb] = w;
+
+  res_rowadr[0] = 0;
+  for (int r=1; r < nc; r++) {
+    res_rowadr[r] = res_rowadr[r-1] + res_rownnz[r-1];
+  }
+
+  mj_freeStack(d);
+  *nbatch_out = nb;
+  *had_colsuper_out = (colsuper != NULL);
+  return res_rowadr[nc-1] + res_rownnz[nc-1];
+}
+
+
+// fill lower-triangular res_colind linearly from arrays captured by
+// mj_sqrMatTDSparseSymbolic1PassCount (res_rowadr must already include any M/S shifts)
+void mj_sqrMatTDSparseSymbolic1PassFill(
+    int* restrict res_rownnz, const int* restrict res_rowadr, int* restrict res_colind, int nc,
+    const int* restrict tmp_j, const int* restrict batch_c, const int* restrict batch_ns,
+    const int* restrict batch_off, int nbatch, const int* restrict colsuper) {
+  if (nc <= 0) {
+    return;
+  }
+  mju_zeroInt(res_rownnz, nc);
+  if (!colsuper) {
+    for (int b=0; b < nbatch; b++) {
+      int c = batch_c[b];
+      res_colind[res_rowadr[c] + res_rownnz[c]++] = c;
+      int p0 = batch_off[b], p1 = batch_off[b+1];
+      for (int p=p0; p < p1; p++) {
+        int j = tmp_j[p];
+        res_colind[res_rowadr[j] + res_rownnz[j]++] = c;
+      }
+    }
+  } else {
+    for (int b=0; b < nbatch; b++) {
+      int c = batch_c[b];
+      int ns = batch_ns[b];
+      int p0 = batch_off[b], p1 = batch_off[b+1];
+      if (ns == 1) {
+        res_colind[res_rowadr[c] + res_rownnz[c]++] = c;
+        for (int p=p0; p < p1; p++) {
+          int j = tmp_j[p];
+          int ns_j = 1 + colsuper[j];
+          for (int t=0; t < ns_j; t++) {
+            int row = j + t;
+            res_colind[res_rowadr[row] + res_rownnz[row]++] = c;
+          }
+        }
+      } else {
+        for (int s=0; s < ns; s++) {
+          int col = c + s;
+          int adr_col = res_rowadr[col] + res_rownnz[col];
+          for (int k=0; k <= s; k++) {
+            res_colind[adr_col+k] = c + k;
+          }
+          res_rownnz[col] += s + 1;
+        }
+        for (int p=p0; p < p1; p++) {
+          int j = tmp_j[p];
+          int ns_j = 1 + colsuper[j];
+          for (int t=0; t < ns_j; t++) {
+            int row = j + t;
+            int adr_j = res_rowadr[row] + res_rownnz[row];
+            for (int s=0; s < ns; s++) {
+              res_colind[adr_j+s] = c + s;
+            }
+            res_rownnz[row] += ns;
+          }
+        }
+      }
+    }
+  }
+}
+
 
 // column-based symbolic phase for sparse matrix squaring: compute sparsity pattern of M'*M
 //   if res_colind is NULL: count mode, fill res_rownnz/res_rowadr, return nnz

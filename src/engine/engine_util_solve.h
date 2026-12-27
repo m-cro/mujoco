@@ -50,6 +50,22 @@ MJAPI int mju_cholFactorSymbolic(int* L_colind, int* L_rownnz, int* L_rowadr,
                                  int* L_super, const int* rownnz, const int* rowadr,
                                  const int* colind, int n, mjData* d);
 
+// single-pass symbolic reverse-Cholesky count+capture from strict upper-triangular CSR pattern;
+// returns total L nnz and sets *nchain_out, or -1 if tmp_i overflows cap
+int mj_cholFactorSymbolic1PassCount(
+    int* L_rownnz, int* L_rowadr, int* LT_rownnz, int* LT_rowadr,
+    int* tmp_i, int cap, int* chain_rstart, int* chain_rend, int* chain_off,
+    unsigned char* ov_ok, int* nchain_out,
+    const int* rownnz, const int* rowadr, const int* colind, int n, mjData* d);
+
+// populate L_colind, LT_colind, LT_map, and L_super linearly from arrays captured by
+// mj_cholFactorSymbolic1PassCount (no elimination-tree walk)
+void mj_cholFactorSymbolic1PassFill(
+    int* L_colind, const int* L_rownnz, const int* L_rowadr,
+    int* LT_colind, const int* LT_rownnz, const int* LT_rowadr, int* LT_map, int* L_super,
+    const int* tmp_i, const int* chain_rstart, const int* chain_rend, const int* chain_off,
+    const unsigned char* ov_ok, int nchain, int n, mjData* d);
+
 // symbolic reverse-Cholesky of a matrix of dense bs x bs blocks, from its block pattern: the same
 // L arrays, entry for entry, as mju_cholFactorSymbolic computes from the dof-level pattern that
 // expands each block, for the n = bs*nb dofs, in time and scratch linear in the block entries

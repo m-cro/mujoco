@@ -2025,6 +2025,8 @@ typedef struct {
   int* L_super;           // Cholesky factor supernode sizes              (nv x 1)
   mjtNum* L;              // Cholesky factor                              (nL x 1)
   mjtNum* Lcone;          // Cholesky factor with cone contributions      (nL x 1)
+  size_t nH_cap;          // exact H upper bound from primalTryReorder (0 if unordered)
+  size_t nL_hint;         // block-graph L nnz bound from primalTryReorder (0 if unordered)
 
   // Newton sparse fill-reducing ordering (MakeHessian): NULL when natural order is kept
   int* perm;              // DOF permutation old -> new                   (nv x 1)
@@ -2578,6 +2580,11 @@ static void PrimalAllocate(const mjModel* m, mjData* d, mjPrimalContext* ctx, in
   // CG: per-dof folded diagonal, for mj_effPrecFold
   int nep = !flg_Newton ? mj_effFoldDiagSize(m, d, ctx->island) : 0;
 
+  // dense Newton without cones: allocate optional H so HessianIncremental can refactorize
+  // instead of chaining repeated mju_cholUpdate calls
+  int has_cone = is_elliptic || ctx->has_capstan;
+  int dense_H = flg_Newton && !is_sparse && !has_cone && nv <= 128;
+
   for (int pass = 0; pass < 2; pass++) {
     if (pass) {
       // keep the folded diagonal only if the stack holds it with the other arrays and the
@@ -2597,6 +2604,14 @@ static void PrimalAllocate(const mjModel* m, mjData* d, mjPrimalContext* ctx, in
           nNum -= nep;
           nep = 0;
           mj_warning(d, mjWARN_CNSTRFULL, d->narena);
+        }
+      }
+      if (dense_H) {
+        size_t need = mj_stackBytes(sizeof(mjtNum)*nNum, _Alignof(mjtNum)) +
+                      mj_stackBytes(sizeof(int)*nInt, _Alignof(int));
+        if (need > mj_stackBytesAvailable(d)) {
+          nNum -= (size_t)nv * nv;
+          dense_H = 0;
         }
       }
       numblock = mjSTACKALLOC(d, nNum, mjtNum);
@@ -2640,7 +2655,6 @@ static void PrimalAllocate(const mjModel* m, mjData* d, mjPrimalContext* ctx, in
 
     // solver-specific arrays
     if (flg_Newton) {
-      int has_cone = is_elliptic || ctx->has_capstan;
       CARVE_NUM(ctx->D,       nefc);
       CARVE_NUM(ctx->cholupd, nv);
       if (has_cone) {
@@ -2653,11 +2667,13 @@ static void PrimalAllocate(const mjModel* m, mjData* d, mjPrimalContext* ctx, in
       } else {
         ctx->nL = nv*nv;
         CARVE_NUM(ctx->L, ctx->nL);
-        if (has_cone) {
+        if (has_cone || dense_H) {
           ctx->nH = nv*nv;
           CARVE_NUM(ctx->H, ctx->nH);
-          CARVE_NUM(ctx->Lcone, ctx->nL);
-          CARVE_INT(ctx->dense_cols, nv);
+          if (has_cone) {
+            CARVE_NUM(ctx->Lcone, ctx->nL);
+            CARVE_INT(ctx->dense_cols, nv);
+          }
         }
       }
     } else {
@@ -4826,6 +4842,8 @@ static void primalTryReorder(const mjModel* m, mjData* d, mjPrimalContext* ctx,
 
   int* P_int = mjSTACKALLOC(d, nP_int, int);
   mjtNum* P_num = mjSTACKALLOC(d, nP_num, mjtNum);
+  ctx->nH_cap       = nH_cap;
+  ctx->nL_hint      = nL_perm;
   ctx->perm         = perm;
   ctx->HJ_colind    = P_int;  P_int += nJ;
   ctx->HJT_rownnz   = P_int;  P_int += nv;
@@ -4974,6 +4992,8 @@ static int MakeHessian(const mjModel* m, mjData* d, mjPrimalContext* ctx) {
   int nv = ctx->nv, nefc = ctx->nefc;
 
   // default Hessian inputs to natural DOF order
+  ctx->nH_cap       = 0;
+  ctx->nL_hint      = 0;
   ctx->perm         = NULL;
   ctx->HJ_colind    = ctx->J_colind;
   ctx->HJ           = ctx->J;
@@ -5020,47 +5040,138 @@ static int MakeHessian(const mjModel* m, mjData* d, mjPrimalContext* ctx) {
     // adopt supernode minimum-degree ordering when it substantially reduces Cholesky flops
     primalTryReorder(m, d, ctx, cg_bytes, loop_bytes);
 
-    // count Hessian nonzeros, initialize rowadr, rownnz
-    ctx->nH = mju_sqrMatTDSparseSymbolic(
-        ctx->H_rownnz, ctx->H_rowadr, NULL, NULL,
-        nefc, nv, ctx->J_rownnz, ctx->J_rowadr, ctx->HJ_colind, ctx->J_rowsuper,
-        ctx->HJT_rownnz, ctx->HJT_rowadr, ctx->HJT_colind, ctx->HJT_rowsuper, d);
+    int nM_tot = ctx->HM_rowadr[nv-1] + ctx->HM_rownnz[nv-1];
+    int used_h1 = 0;
 
-    // add M nonzeros to Hessian total (unavoidable overcounting since H_colind is still unknown)
-    ctx->nH += ctx->HM_rowadr[nv-1] + ctx->HM_rownnz[nv-1];
-
-    // add discrete-metric nonzeros
-    ctx->nH += ctx->nS;
-
-    // check stack space for H, H_colind, HT_colind plus symbolic Cholesky counting scratch
-    size_t H_bytes =
-        mj_stackBytes((size_t)ctx->nH * sizeof(mjtNum), _Alignof(mjtNum)) +
-        mj_stackBytes(2 * (size_t)ctx->nH * sizeof(int), _Alignof(int));
-    size_t chol_count_bytes =
-        mj_stackFrameBytes() + 2 * mj_stackBytes((size_t)nv * sizeof(int), _Alignof(int));
-    if (mj_stackBytesAvailable(d) < H_bytes + cg_bytes + mjMAX(chol_count_bytes, loop_bytes)) {
-      mj_warning(d, mjWARN_CNSTRFULL, d->narena);
-      return 0;
+    // single-pass H = J'*D*J symbolic when nH_cap is pre-reserved by primalTryReorder
+    if (ctx->nH_cap > 0 && ctx->nH_cap <= (size_t)0x3fffffff) {
+      size_t nH_cap = ctx->nH_cap;
+      size_t H_int_bytes = mj_stackBytes(2 * nH_cap * sizeof(int), _Alignof(int));
+      size_t H_num_bytes = mj_stackBytes(nH_cap * sizeof(mjtNum), _Alignof(mjtNum));
+      size_t b_bytes = mj_stackFrameBytes() +
+                       mj_stackBytes((3 * (size_t)nv + 1) * sizeof(int), _Alignof(int));
+      if (mj_stackBytesAvailable(d) >= H_int_bytes + H_num_bytes + cg_bytes +
+                                       mjMAX(b_bytes, loop_bytes)) {
+        int* H_intblock = mjSTACKALLOC(d, 2 * nH_cap, int);
+        ctx->H_colind   = H_intblock;
+        ctx->HT_colind  = H_intblock + nH_cap;
+        mj_markStack(d);
+        int* b_int = mjSTACKALLOC(d, 3 * (size_t)nv + 1, int);
+        int* batch_c = b_int;
+        int* batch_ns = batch_c + nv;
+        int* batch_off = batch_ns + nv;
+        int nbatch = 0, had_colsuper = 0;
+        int nH_j = mj_sqrMatTDSparseSymbolic1PassCount(
+            ctx->H_rownnz, ctx->H_rowadr, ctx->HT_colind, (int)nH_cap,
+            batch_c, batch_ns, batch_off, &nbatch, &had_colsuper,
+            nefc, nv, ctx->J_rownnz, ctx->J_rowadr, ctx->HJ_colind, ctx->J_rowsuper,
+            ctx->HJT_rownnz, ctx->HJT_rowadr, ctx->HJT_colind, ctx->HJT_rowsuper, d);
+        if (nH_j >= 0 && (size_t)nH_j + (size_t)nM_tot + (size_t)ctx->nS <= nH_cap) {
+          ctx->nH = nH_j + nM_tot + ctx->nS;
+          int shift = 0;
+          for (int r=0; r < nv-1; r++) {
+            shift += ctx->HM_rownnz[r] + (ctx->nS ? ctx->S_rownnz[r] : 0);
+            ctx->H_rowadr[r+1] += shift;
+          }
+          mj_sqrMatTDSparseSymbolic1PassFill(
+              ctx->H_rownnz, ctx->H_rowadr, ctx->H_colind, nv,
+              ctx->HT_colind, batch_c, batch_ns, batch_off, nbatch,
+              had_colsuper ? ctx->HJT_rowsuper : NULL);
+          used_h1 = 1;
+        }
+        mj_freeStack(d);
+        if (used_h1) {
+          // allocate exact ctx->H after batch scratch is released
+          ctx->H = mjSTACKALLOC(d, ctx->nH, mjtNum);
+        }
+      }
     }
 
-    // nH is known: allocate H, H_colind, HT_colind
-    ctx->H          = mjSTACKALLOC(d, ctx->nH, mjtNum);
-    int* H_intblock = mjSTACKALLOC(d, 2*ctx->nH, int);
-    ctx->H_colind   = H_intblock;
-    ctx->HT_colind  = H_intblock + ctx->nH;
+    // fallback: single-pass with temporary capture when arena has headroom, else 2-pass
+    if (!used_h1) {
+      size_t avail = mj_stackBytesAvailable(d);
+      size_t cap_est = (size_t)2 * ctx->nJ + 4 * (size_t)nv;
+      size_t h1_bytes = mj_stackBytes((cap_est + 3 * (size_t)nv + 1) * sizeof(int), _Alignof(int));
+      int tried_h1_tmp = 0;
+      if (ctx->nH_cap == 0 && cap_est > 0 && cap_est <= (size_t)0x3fffffff &&
+          avail >= 16 * h1_bytes + cg_bytes + loop_bytes) {
+        int* h1_int = mjSTACKALLOC(d, cap_est + 3 * (size_t)nv + 1, int);
+        int* tmp_j = h1_int;
+        int* batch_c = tmp_j + cap_est;
+        int* batch_ns = batch_c + nv;
+        int* batch_off = batch_ns + nv;
+        int nbatch = 0, had_colsuper = 0;
+        int nH_j = mj_sqrMatTDSparseSymbolic1PassCount(
+            ctx->H_rownnz, ctx->H_rowadr, tmp_j, (int)cap_est,
+            batch_c, batch_ns, batch_off, &nbatch, &had_colsuper,
+            nefc, nv, ctx->J_rownnz, ctx->J_rowadr, ctx->HJ_colind, ctx->J_rowsuper,
+            ctx->HJT_rownnz, ctx->HJT_rowadr, ctx->HJT_colind, ctx->HJT_rowsuper, d);
+        if (nH_j >= 0) {
+          tried_h1_tmp = 1;
+          ctx->nH = nH_j + nM_tot + ctx->nS;
+          size_t H_bytes =
+              mj_stackBytes((size_t)ctx->nH * sizeof(mjtNum), _Alignof(mjtNum)) +
+              mj_stackBytes(2 * (size_t)ctx->nH * sizeof(int), _Alignof(int));
+          size_t chol_count_bytes =
+              mj_stackFrameBytes() + 2 * mj_stackBytes((size_t)nv * sizeof(int), _Alignof(int));
+          if (mj_stackBytesAvailable(d) < H_bytes + cg_bytes +
+                                           mjMAX(chol_count_bytes, loop_bytes)) {
+            mj_warning(d, mjWARN_CNSTRFULL, d->narena);
+            return 0;
+          }
+          ctx->H          = mjSTACKALLOC(d, ctx->nH, mjtNum);
+          int* H_intblock = mjSTACKALLOC(d, 2 * ctx->nH, int);
+          ctx->H_colind   = H_intblock;
+          ctx->HT_colind  = H_intblock + ctx->nH;
+          int shift = 0;
+          for (int r=0; r < nv-1; r++) {
+            shift += ctx->HM_rownnz[r] + (ctx->nS ? ctx->S_rownnz[r] : 0);
+            ctx->H_rowadr[r+1] += shift;
+          }
+          mj_sqrMatTDSparseSymbolic1PassFill(
+              ctx->H_rownnz, ctx->H_rowadr, ctx->H_colind, nv,
+              tmp_j, batch_c, batch_ns, batch_off, nbatch,
+              had_colsuper ? ctx->HJT_rowsuper : NULL);
+          used_h1 = 1;
+        }
+      }
+      if (!used_h1) {
+        (void)tried_h1_tmp;
+        // count Hessian nonzeros, initialize rowadr, rownnz
+        ctx->nH = mju_sqrMatTDSparseSymbolic(
+            ctx->H_rownnz, ctx->H_rowadr, NULL, NULL,
+            nefc, nv, ctx->J_rownnz, ctx->J_rowadr, ctx->HJ_colind, ctx->J_rowsuper,
+            ctx->HJT_rownnz, ctx->HJT_rowadr, ctx->HJT_colind, ctx->HJT_rowsuper, d);
+        ctx->nH += nM_tot + ctx->nS;
 
-    // shift H row addresses to make room for M and the discrete metric
-    int shift = 0;
-    for (int r=0; r < nv-1; r++) {
-      shift += ctx->HM_rownnz[r] + (ctx->nS ? ctx->S_rownnz[r] : 0);
-      ctx->H_rowadr[r+1] += shift;
+        size_t H_bytes =
+            mj_stackBytes((size_t)ctx->nH * sizeof(mjtNum), _Alignof(mjtNum)) +
+            mj_stackBytes(2 * (size_t)ctx->nH * sizeof(int), _Alignof(int));
+        size_t chol_count_bytes =
+            mj_stackFrameBytes() + 2 * mj_stackBytes((size_t)nv * sizeof(int), _Alignof(int));
+        if (mj_stackBytesAvailable(d) < H_bytes + cg_bytes +
+                                           mjMAX(chol_count_bytes, loop_bytes)) {
+          mj_warning(d, mjWARN_CNSTRFULL, d->narena);
+          return 0;
+        }
+
+        ctx->H          = mjSTACKALLOC(d, ctx->nH, mjtNum);
+        int* H_intblock = mjSTACKALLOC(d, 2 * ctx->nH, int);
+        ctx->H_colind   = H_intblock;
+        ctx->HT_colind  = H_intblock + ctx->nH;
+
+        int shift = 0;
+        for (int r=0; r < nv-1; r++) {
+          shift += ctx->HM_rownnz[r] + (ctx->nS ? ctx->S_rownnz[r] : 0);
+          ctx->H_rowadr[r+1] += shift;
+        }
+
+        mju_sqrMatTDSparseSymbolic(
+            ctx->H_rownnz, ctx->H_rowadr, ctx->H_colind, NULL,
+            nefc, nv, ctx->J_rownnz, ctx->J_rowadr, ctx->HJ_colind, ctx->J_rowsuper,
+            ctx->HJT_rownnz, ctx->HJT_rowadr, ctx->HJT_colind, ctx->HJT_rowsuper, d);
+      }
     }
-
-    // compute H = J'*D*J: symbolic phase
-    mju_sqrMatTDSparseSymbolic(
-        ctx->H_rownnz, ctx->H_rowadr, ctx->H_colind, NULL,
-        nefc, nv, ctx->J_rownnz, ctx->J_rowadr, ctx->HJ_colind, ctx->J_rowsuper,
-        ctx->HJT_rownnz, ctx->HJT_rowadr, ctx->HJT_colind, ctx->HJT_rowsuper, d);
 
     // compute H = J'*D*J: numeric phase
     mju_sqrMatTDSparseNumeric(
@@ -5079,45 +5190,141 @@ static int MakeHessian(const mjModel* m, mjData* d, mjPrimalContext* ctx) {
                          ctx->S_val, ctx->S_rownnz, ctx->S_rowadr, ctx->S_colind);
     }
 
-    // compute H' sparse structure (upper triangle, required for symbolic Cholesky)
-    mju_transposeSparse(NULL, NULL, nv, nv, ctx->HT_rownnz, ctx->HT_rowadr, ctx->HT_colind, NULL,
-                        ctx->H_rownnz, ctx->H_rowadr, ctx->H_colind, NULL);
+    // compute strict upper triangle of H' (required for symbolic Cholesky)
+    mj_transposeLowerToStrictUpper(nv, ctx->HT_rownnz, ctx->HT_rowadr, ctx->HT_colind,
+                                   ctx->H_rownnz, ctx->H_rowadr, ctx->H_colind);
 
-    // count total and row non-zeros of reverse-Cholesky factors L and LT
-    ctx->nL = mju_cholFactorSymbolic(NULL, ctx->L_rownnz, ctx->L_rowadr, NULL,
-                                     ctx->LT_rownnz, ctx->LT_rowadr, NULL, NULL,
-                                     ctx->HT_rownnz, ctx->HT_rowadr, ctx->HT_colind,
-                                     nv, d);
-
-    // nL is known: check stack space, then allocate L_colind, LT_colind, LT_map, L, Lcone
-    // L_colind + LT_colind + LT_map + pathcost + L_super
+    // symbolic reverse-Cholesky: single-pass when nL_hint or headroom is available, else 2-pass
     int has_cone = ctx->is_elliptic || ctx->has_capstan;
-    size_t nL_int = 3*(size_t)ctx->nL + 2*(size_t)nv;
-    size_t nL_num = has_cone ? 2*(size_t)ctx->nL : (size_t)ctx->nL;  // L + Lcone
-    size_t L_bytes =
-        mj_stackBytes(nL_int * sizeof(int), _Alignof(int)) +
-        mj_stackBytes(nL_num * sizeof(mjtNum), _Alignof(mjtNum));
-    size_t chol_fill_bytes =
-        mj_stackFrameBytes() + 3 * mj_stackBytes((size_t)nv * sizeof(int), _Alignof(int));
-    if (mj_stackBytesAvailable(d) < L_bytes + mjMAX(chol_fill_bytes, loop_bytes)) {
-      mj_warning(d, mjWARN_CNSTRFULL, d->narena);
-      return 0;
-    }
-    int* L_intblock    = mjSTACKALLOC(d, nL_int, int);
-    mjtNum* L_numblock = mjSTACKALLOC(d, nL_num, mjtNum);
-    ctx->L_colind      = L_intblock;
-    ctx->LT_colind     = L_intblock + ctx->nL;
-    ctx->LT_map        = L_intblock + 2*ctx->nL;
-    ctx->pathcost      = L_intblock + 3*ctx->nL;
-    ctx->L_super       = L_intblock + 3*ctx->nL + nv;
-    ctx->L             = L_numblock;
-    ctx->Lcone         = has_cone ? L_numblock + ctx->nL : NULL;
+    int used_l1 = 0;
+    if (ctx->nL_hint > 0 && ctx->nL_hint <= (size_t)0x3fffffff) {
+      size_t nL_cap = ctx->nL_hint;
+      size_t nL_int = 3 * nL_cap + 2 * (size_t)nv;
+      size_t nL_num = has_cone ? 2 * nL_cap : nL_cap;
+      size_t L_bytes =
+          mj_stackBytes(nL_int * sizeof(int), _Alignof(int)) +
+          mj_stackBytes(nL_num * sizeof(mjtNum), _Alignof(mjtNum));
+      size_t c_bytes = mj_stackFrameBytes() +
+                       mj_stackBytes((3 * (size_t)nv + 1) * sizeof(int), _Alignof(int)) +
+                       mj_stackBytes((size_t)nv, 1);
+      if (mj_stackBytesAvailable(d) >= L_bytes + mjMAX(c_bytes, loop_bytes)) {
+        int* L_intblock    = mjSTACKALLOC(d, nL_int, int);
+        mjtNum* L_numblock = mjSTACKALLOC(d, nL_num, mjtNum);
+        ctx->L_colind      = L_intblock;
+        ctx->LT_colind     = L_intblock + nL_cap;
+        ctx->LT_map        = L_intblock + 2 * nL_cap;
+        ctx->pathcost      = L_intblock + 3 * nL_cap;
+        ctx->L_super       = L_intblock + 3 * nL_cap + nv;
+        ctx->L             = L_numblock;
+        ctx->Lcone         = has_cone ? L_numblock + nL_cap : NULL;
 
-    // symbolic Cholesky: populate L_colind and LT structures
-    mju_cholFactorSymbolic(ctx->L_colind, ctx->L_rownnz, ctx->L_rowadr,
-                           ctx->LT_colind, ctx->LT_rownnz, ctx->LT_rowadr, ctx->LT_map,
-                           ctx->L_super, ctx->HT_rownnz, ctx->HT_rowadr, ctx->HT_colind,
-                           nv, d);
+        mj_markStack(d);
+        int* ch_int = mjSTACKALLOC(d, 3 * (size_t)nv + 1, int);
+        unsigned char* ov_ok = (unsigned char*) mjSTACKALLOC(d, nv, char);
+        int* chain_rstart = ch_int;
+        int* chain_rend = chain_rstart + nv;
+        int* chain_off = chain_rend + nv;
+        int nchain = 0;
+        int* tmp_i = (int*) ctx->L;
+        int tmp_cap = (int)(nL_cap * (sizeof(mjtNum) / sizeof(int)));
+        int nL_got = mj_cholFactorSymbolic1PassCount(
+            ctx->L_rownnz, ctx->L_rowadr, ctx->LT_rownnz, ctx->LT_rowadr,
+            tmp_i, tmp_cap, chain_rstart, chain_rend, chain_off, ov_ok, &nchain,
+            ctx->HT_rownnz, ctx->HT_rowadr, ctx->HT_colind, nv, d);
+        if (nL_got >= 0 && (size_t)nL_got <= nL_cap) {
+          ctx->nL = nL_got;
+          mj_cholFactorSymbolic1PassFill(
+              ctx->L_colind, ctx->L_rownnz, ctx->L_rowadr,
+              ctx->LT_colind, ctx->LT_rownnz, ctx->LT_rowadr, ctx->LT_map, ctx->L_super,
+              tmp_i, chain_rstart, chain_rend, chain_off, ov_ok, nchain, nv, d);
+          used_l1 = 1;
+        }
+        mj_freeStack(d);
+      }
+    }
+
+    if (!used_l1 && ctx->nL_hint == 0) {
+      size_t avail = mj_stackBytesAvailable(d);
+      size_t cap_est = (size_t)2 * ctx->nH + 4 * (size_t)nv;
+      size_t l1_bytes = mj_stackBytes((cap_est + 3 * (size_t)nv + 1) * sizeof(int), _Alignof(int)) +
+                        mj_stackBytes((size_t)nv, 1);
+      if (cap_est > 0 && cap_est <= (size_t)0x3fffffff &&
+          avail >= 16 * l1_bytes + loop_bytes) {
+        int* l1_int = mjSTACKALLOC(d, cap_est + 3 * (size_t)nv + 1, int);
+        unsigned char* ov_ok = (unsigned char*) mjSTACKALLOC(d, nv, char);
+        int* tmp_i = l1_int;
+        int* chain_rstart = tmp_i + cap_est;
+        int* chain_rend = chain_rstart + nv;
+        int* chain_off = chain_rend + nv;
+        int nchain = 0;
+        int nL_got = mj_cholFactorSymbolic1PassCount(
+            ctx->L_rownnz, ctx->L_rowadr, ctx->LT_rownnz, ctx->LT_rowadr,
+            tmp_i, (int)cap_est, chain_rstart, chain_rend, chain_off, ov_ok, &nchain,
+            ctx->HT_rownnz, ctx->HT_rowadr, ctx->HT_colind, nv, d);
+        if (nL_got >= 0) {
+          ctx->nL = nL_got;
+          size_t nL_int = 3 * (size_t)ctx->nL + 2 * (size_t)nv;
+          size_t nL_num = has_cone ? 2 * (size_t)ctx->nL : (size_t)ctx->nL;
+          size_t L_bytes =
+              mj_stackBytes(nL_int * sizeof(int), _Alignof(int)) +
+              mj_stackBytes(nL_num * sizeof(mjtNum), _Alignof(mjtNum));
+          size_t fill_bytes = mj_stackFrameBytes() +
+                              mj_stackBytes((size_t)nv * sizeof(int), _Alignof(int));
+          if (mj_stackBytesAvailable(d) < L_bytes + mjMAX(fill_bytes, loop_bytes)) {
+            mj_warning(d, mjWARN_CNSTRFULL, d->narena);
+            return 0;
+          }
+          int* L_intblock    = mjSTACKALLOC(d, nL_int, int);
+          mjtNum* L_numblock = mjSTACKALLOC(d, nL_num, mjtNum);
+          ctx->L_colind      = L_intblock;
+          ctx->LT_colind     = L_intblock + ctx->nL;
+          ctx->LT_map        = L_intblock + 2 * ctx->nL;
+          ctx->pathcost      = L_intblock + 3 * ctx->nL;
+          ctx->L_super       = L_intblock + 3 * ctx->nL + nv;
+          ctx->L             = L_numblock;
+          ctx->Lcone         = has_cone ? L_numblock + ctx->nL : NULL;
+          mj_cholFactorSymbolic1PassFill(
+              ctx->L_colind, ctx->L_rownnz, ctx->L_rowadr,
+              ctx->LT_colind, ctx->LT_rownnz, ctx->LT_rowadr, ctx->LT_map, ctx->L_super,
+              tmp_i, chain_rstart, chain_rend, chain_off, ov_ok, nchain, nv, d);
+          used_l1 = 1;
+        }
+      }
+    }
+
+    if (!used_l1) {
+      // count total and row non-zeros of reverse-Cholesky factors L and LT
+      ctx->nL = mju_cholFactorSymbolic(NULL, ctx->L_rownnz, ctx->L_rowadr, NULL,
+                                       ctx->LT_rownnz, ctx->LT_rowadr, NULL, NULL,
+                                       ctx->HT_rownnz, ctx->HT_rowadr, ctx->HT_colind,
+                                       nv, d);
+
+      size_t nL_int = 3 * (size_t)ctx->nL + 2 * (size_t)nv;
+      size_t nL_num = has_cone ? 2 * (size_t)ctx->nL : (size_t)ctx->nL;
+      size_t L_bytes =
+          mj_stackBytes(nL_int * sizeof(int), _Alignof(int)) +
+          mj_stackBytes(nL_num * sizeof(mjtNum), _Alignof(mjtNum));
+      size_t chol_fill_bytes =
+          mj_stackFrameBytes() + 3 * mj_stackBytes((size_t)nv * sizeof(int), _Alignof(int));
+      if (mj_stackBytesAvailable(d) < L_bytes + mjMAX(chol_fill_bytes, loop_bytes)) {
+        mj_warning(d, mjWARN_CNSTRFULL, d->narena);
+        return 0;
+      }
+      int* L_intblock    = mjSTACKALLOC(d, nL_int, int);
+      mjtNum* L_numblock = mjSTACKALLOC(d, nL_num, mjtNum);
+      ctx->L_colind      = L_intblock;
+      ctx->LT_colind     = L_intblock + ctx->nL;
+      ctx->LT_map        = L_intblock + 2 * ctx->nL;
+      ctx->pathcost      = L_intblock + 3 * ctx->nL;
+      ctx->L_super       = L_intblock + 3 * ctx->nL + nv;
+      ctx->L             = L_numblock;
+      ctx->Lcone         = has_cone ? L_numblock + ctx->nL : NULL;
+
+      mju_cholFactorSymbolic(ctx->L_colind, ctx->L_rownnz, ctx->L_rowadr,
+                             ctx->LT_colind, ctx->LT_rownnz, ctx->LT_rowadr, ctx->LT_map,
+                             ctx->L_super, ctx->HT_rownnz, ctx->HT_rowadr, ctx->HT_colind,
+                             nv, d);
+    }
 
     // fold gate inputs, fixed for the solve since the L pattern is fixed:
     // pathcost[r] totals the L row nonzeros along the reverse-etree path from
