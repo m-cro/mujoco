@@ -2758,6 +2758,274 @@ static mjNOINLINE void factorIUpdateRow(mjtNum* mat, const int* rowadr, const in
 }
 
 
+// r0[0..n-1] = (((r0 + s0*f0) + s1*f1) + s2*f2) + s3*f3  (n > 0, multiple of 4)
+static inline void factorIAddToScl1x4(mjtNum* restrict r0, const mjtNum* restrict s0,
+                                      const mjtNum* restrict s1, const mjtNum* restrict s2,
+                                      const mjtNum* restrict s3,
+                                      mjtNum f0, mjtNum f1, mjtNum f2, mjtNum f3, int n) {
+  mjtNum4 vf0 = v4_splat(f0), vf1 = v4_splat(f1);
+  mjtNum4 vf2 = v4_splat(f2), vf3 = v4_splat(f3);
+
+  for (int q=0; q < n; q += 4) {
+    mjtNum4 rv = v4_add(v4_load(r0 + q), v4_mul(v4_load(s0 + q), vf0));
+    rv = v4_add(rv, v4_mul(v4_load(s1 + q), vf1));
+    rv = v4_add(rv, v4_mul(v4_load(s2 + q), vf2));
+    v4_store(r0 + q, v4_add(rv, v4_mul(v4_load(s3 + q), vf3)));
+  }
+}
+
+
+// r0..r3[0..n-1] = (((r + s0*f0) + s1*f1) + s2*f2) + s3*f3  (n > 0, multiple of 4)
+// each source row is loaded once per step and applied to all four destination rows
+static inline void factorIAddToScl4x4(mjtNum* restrict r0, mjtNum* restrict r1,
+                                      mjtNum* restrict r2, mjtNum* restrict r3,
+                                      const mjtNum* restrict s0, const mjtNum* restrict s1,
+                                      const mjtNum* restrict s2, const mjtNum* restrict s3,
+                                      const mjtNum f0[4], const mjtNum f1[4],
+                                      const mjtNum f2[4], const mjtNum f3[4], int n) {
+  mjtNum f00 = f0[0], f01 = f0[1], f02 = f0[2], f03 = f0[3];
+  mjtNum f10 = f1[0], f11 = f1[1], f12 = f1[2], f13 = f1[3];
+  mjtNum f20 = f2[0], f21 = f2[1], f22 = f2[2], f23 = f2[3];
+  mjtNum f30 = f3[0], f31 = f3[1], f32 = f3[2], f33 = f3[3];
+
+#if defined(mjVECTORIZE) && !defined(mjUSESINGLE) && defined(__ARM_NEON) && \
+    (defined(__aarch64__) || defined(_M_ARM64))
+  for (int q=0; q < n; q += 2) {
+    float64x2_t v0 = vld1q_f64(s0 + q);
+    float64x2_t v1 = vld1q_f64(s1 + q);
+    float64x2_t v2 = vld1q_f64(s2 + q);
+    float64x2_t v3 = vld1q_f64(s3 + q);
+    float64x2_t a0 = vld1q_f64(r0 + q);
+    float64x2_t a1 = vld1q_f64(r1 + q);
+    float64x2_t a2 = vld1q_f64(r2 + q);
+    float64x2_t a3 = vld1q_f64(r3 + q);
+    a0 = vaddq_f64(a0, vmulq_n_f64(v0, f00));
+    a1 = vaddq_f64(a1, vmulq_n_f64(v0, f01));
+    a2 = vaddq_f64(a2, vmulq_n_f64(v0, f02));
+    a3 = vaddq_f64(a3, vmulq_n_f64(v0, f03));
+    a0 = vaddq_f64(a0, vmulq_n_f64(v1, f10));
+    a1 = vaddq_f64(a1, vmulq_n_f64(v1, f11));
+    a2 = vaddq_f64(a2, vmulq_n_f64(v1, f12));
+    a3 = vaddq_f64(a3, vmulq_n_f64(v1, f13));
+    a0 = vaddq_f64(a0, vmulq_n_f64(v2, f20));
+    a1 = vaddq_f64(a1, vmulq_n_f64(v2, f21));
+    a2 = vaddq_f64(a2, vmulq_n_f64(v2, f22));
+    a3 = vaddq_f64(a3, vmulq_n_f64(v2, f23));
+    a0 = vaddq_f64(a0, vmulq_n_f64(v3, f30));
+    a1 = vaddq_f64(a1, vmulq_n_f64(v3, f31));
+    a2 = vaddq_f64(a2, vmulq_n_f64(v3, f32));
+    a3 = vaddq_f64(a3, vmulq_n_f64(v3, f33));
+    vst1q_f64(r0 + q, a0);
+    vst1q_f64(r1 + q, a1);
+    vst1q_f64(r2 + q, a2);
+    vst1q_f64(r3 + q, a3);
+  }
+#else
+  for (int q=0; q < n; q += 4) {
+    mjtNum4 v0 = v4_load(s0 + q);
+    mjtNum4 v1 = v4_load(s1 + q);
+    mjtNum4 v2 = v4_load(s2 + q);
+    mjtNum4 v3 = v4_load(s3 + q);
+    mjtNum4 a0 = v4_load(r0 + q);
+    mjtNum4 a1 = v4_load(r1 + q);
+    mjtNum4 a2 = v4_load(r2 + q);
+    mjtNum4 a3 = v4_load(r3 + q);
+    a0 = v4_add(a0, v4_mul(v0, v4_splat(f00)));
+    a1 = v4_add(a1, v4_mul(v0, v4_splat(f01)));
+    a2 = v4_add(a2, v4_mul(v0, v4_splat(f02)));
+    a3 = v4_add(a3, v4_mul(v0, v4_splat(f03)));
+    a0 = v4_add(a0, v4_mul(v1, v4_splat(f10)));
+    a1 = v4_add(a1, v4_mul(v1, v4_splat(f11)));
+    a2 = v4_add(a2, v4_mul(v1, v4_splat(f12)));
+    a3 = v4_add(a3, v4_mul(v1, v4_splat(f13)));
+    a0 = v4_add(a0, v4_mul(v2, v4_splat(f20)));
+    a1 = v4_add(a1, v4_mul(v2, v4_splat(f21)));
+    a2 = v4_add(a2, v4_mul(v2, v4_splat(f22)));
+    a3 = v4_add(a3, v4_mul(v2, v4_splat(f23)));
+    a0 = v4_add(a0, v4_mul(v3, v4_splat(f30)));
+    a1 = v4_add(a1, v4_mul(v3, v4_splat(f31)));
+    a2 = v4_add(a2, v4_mul(v3, v4_splat(f32)));
+    a3 = v4_add(a3, v4_mul(v3, v4_splat(f33)));
+    v4_store(r0 + q, a0);
+    v4_store(r1 + q, a1);
+    v4_store(r2 + q, a2);
+    v4_store(r3 + q, a3);
+  }
+#endif
+}
+
+
+// r1 += s0*f1, r2 += s0*f2, r3 += s0*f3, with row lengths n3+2, n3+1 and n3
+static inline void factorIAddToScl3Rows(mjtNum* restrict r1, mjtNum* restrict r2,
+                                        mjtNum* restrict r3, const mjtNum* restrict s0,
+                                        mjtNum f1, mjtNum f2, mjtNum f3, int n3) {
+  int q = 0;
+  mjtNum4 vf1 = v4_splat(f1), vf2 = v4_splat(f2), vf3 = v4_splat(f3);
+  for (; q + 4 <= n3; q += 4) {
+    mjtNum4 v = v4_load(s0 + q);
+    v4_store(r1 + q, v4_add(v4_load(r1 + q), v4_mul(v, vf1)));
+    v4_store(r2 + q, v4_add(v4_load(r2 + q), v4_mul(v, vf2)));
+    v4_store(r3 + q, v4_add(v4_load(r3 + q), v4_mul(v, vf3)));
+  }
+  for (; q < n3; q++) {
+    mjtNum v = s0[q];
+    r1[q] += v * f1;
+    r2[q] += v * f2;
+    r3[q] += v * f3;
+  }
+  r1[n3] += s0[n3] * f1;
+  r1[n3+1] += s0[n3+1] * f1;
+  r2[n3] += s0[n3] * f2;
+}
+
+
+// r2 += s1*f2, r3 += s1*f3, with row lengths n3+1 and n3
+static inline void factorIAddToScl2Rows(mjtNum* restrict r2, mjtNum* restrict r3,
+                                        const mjtNum* restrict s1,
+                                        mjtNum f2, mjtNum f3, int n3) {
+  int q = 0;
+  mjtNum4 vf2 = v4_splat(f2), vf3 = v4_splat(f3);
+  for (; q + 4 <= n3; q += 4) {
+    mjtNum4 v = v4_load(s1 + q);
+    v4_store(r2 + q, v4_add(v4_load(r2 + q), v4_mul(v, vf2)));
+    v4_store(r3 + q, v4_add(v4_load(r3 + q), v4_mul(v, vf3)));
+  }
+  for (; q < n3; q++) {
+    mjtNum v = s1[q];
+    r2[q] += v * f2;
+    r3[q] += v * f3;
+  }
+  r2[n3] += s1[n3] * f2;
+}
+
+
+// fuse elimination for four consecutive chain rows (k..k-3, diag >= 7);
+// return first clamped dof index in k-1..k-3 or -1 if none, preserving exact rounding order
+static mjNOINLINE int factorIUpdateChain4(mjtNum* mat, mjtNum* diaginv,
+                                          const int* rowadr, const int* colind,
+                                          int k, int diag, mjtNum invD0) {
+  int start0 = rowadr[k];
+  int diag1 = diag - 1, diag2 = diag - 2, diag3 = diag - 3;
+  mjtNum* s0 = mat + start0;
+  mjtNum* s1 = mat + rowadr[k-1];
+  mjtNum* s2 = mat + rowadr[k-2];
+  mjtNum* s3 = mat + rowadr[k-3];
+  const int* col = colind + start0;
+  int clamped = -1;
+
+  // eliminate row k into k-1, k-2, k-3 in a single pass over s0
+  mjtNum t0_1 = s0[diag1] * invD0;
+  mjtNum t0_2 = s0[diag2] * invD0;
+  mjtNum t0_3 = s0[diag3] * invD0;
+  factorIAddToScl3Rows(s1, s2, s3, s0, -t0_1, -t0_2, -t0_3, diag3 + 1);
+  s0[diag1] = t0_1;
+  s0[diag2] = t0_2;
+  s0[diag3] = t0_3;
+
+  // eliminate row k-1 into k-2, k-3 in a single pass over s1
+  if (s1[diag1] < mjMINVAL) {
+    s1[diag1] = mjMINVAL;
+    clamped = k - 1;
+  }
+  mjtNum invD1 = 1 / s1[diag1];
+  if (diaginv) diaginv[k-1] = invD1;
+  mjtNum t1_2 = s1[diag2] * invD1;
+  mjtNum t1_3 = s1[diag3] * invD1;
+  factorIAddToScl2Rows(s2, s3, s1, -t1_2, -t1_3, diag3 + 1);
+  s1[diag2] = t1_2;
+  s1[diag3] = t1_3;
+
+  // eliminate row k-2 into k-3
+  if (s2[diag2] < mjMINVAL) {
+    s2[diag2] = mjMINVAL;
+    if (clamped < 0) clamped = k - 2;
+  }
+  mjtNum invD2 = 1 / s2[diag2];
+  if (diaginv) diaginv[k-2] = invD2;
+  mjtNum t2_3 = s2[diag3] * invD2;
+  mji_addToScl(s3, s2, -t2_3, diag3 + 1);
+  s2[diag3] = t2_3;
+
+  // clamp pivot of row k-3
+  if (s3[diag3] < mjMINVAL) {
+    s3[diag3] = mjMINVAL;
+    if (clamped < 0) clamped = k - 3;
+  }
+  mjtNum invD3 = 1 / s3[diag3];
+  if (diaginv) diaginv[k-3] = invD3;
+
+  // top rem (0..3) shared ancestor rows above the 4-aligned blocks
+  int b = diag3 & ~3;
+  for (int p=diag3-1; p >= b; p--) {
+    mjtNum* rp = mat + rowadr[col[p]];
+    mjtNum t0 = s0[p] * invD0;
+    mjtNum t1 = s1[p] * invD1;
+    mjtNum t2 = s2[p] * invD2;
+    mjtNum t3 = s3[p] * invD3;
+    mjtNum f0 = -t0, f1 = -t1, f2 = -t2, f3 = -t3;
+    if (b) {
+      factorIAddToScl1x4(rp, s0, s1, s2, s3, f0, f1, f2, f3, b);
+    }
+    for (int q=b; q <= p; q++) {
+      rp[q] = (((rp[q] + s0[q]*f0) + s1[q]*f1) + s2[q]*f2) + s3[q]*f3;
+    }
+    s0[p] = t0;
+    s1[p] = t1;
+    s2[p] = t2;
+    s3[p] = t3;
+  }
+
+  // remaining shared ancestor rows in 4-row blocks
+  mjtNum4 v_invD0 = v4_splat(invD0), v_invD1 = v4_splat(invD1);
+  mjtNum4 v_invD2 = v4_splat(invD2), v_invD3 = v4_splat(invD3);
+  for (int base=b-4; base >= 0; base -= 4) {
+    mjtNum* r[4] = {
+      mat + rowadr[col[base+0]],
+      mat + rowadr[col[base+1]],
+      mat + rowadr[col[base+2]],
+      mat + rowadr[col[base+3]],
+    };
+
+    mjtNum4 sb0 = v4_load(s0 + base), sb1 = v4_load(s1 + base);
+    mjtNum4 sb2 = v4_load(s2 + base), sb3 = v4_load(s3 + base);
+    mjtNum4 tb0 = v4_mul(sb0, v_invD0), tb1 = v4_mul(sb1, v_invD1);
+    mjtNum4 tb2 = v4_mul(sb2, v_invD2), tb3 = v4_mul(sb3, v_invD3);
+    mjtNum t0[4], t1[4], t2[4], t3[4];
+    v4_store(t0, tb0);
+    v4_store(t1, tb1);
+    v4_store(t2, tb2);
+    v4_store(t3, tb3);
+    mjtNum f0[4] = {-t0[0], -t0[1], -t0[2], -t0[3]};
+    mjtNum f1[4] = {-t1[0], -t1[1], -t1[2], -t1[3]};
+    mjtNum f2[4] = {-t2[0], -t2[1], -t2[2], -t2[3]};
+    mjtNum f3[4] = {-t3[0], -t3[1], -t3[2], -t3[3]};
+
+    if (base) {
+      factorIAddToScl4x4(r[0], r[1], r[2], r[3], s0, s1, s2, s3, f0, f1, f2, f3, base);
+    }
+
+    // 4x4 lower-triangular corner at base in exact k..k-3 rounding order
+    mjtNum4 c3 = v4_add(v4_load(r[3] + base), v4_mul(sb0, v4_splat(f0[3])));
+    c3 = v4_add(c3, v4_mul(sb1, v4_splat(f1[3])));
+    c3 = v4_add(c3, v4_mul(sb2, v4_splat(f2[3])));
+    v4_store(r[3] + base, v4_add(c3, v4_mul(sb3, v4_splat(f3[3]))));
+    for (int m=2; m >= 0; m--) {
+      for (int q=0; q <= m; q++) {
+        r[m][base+q] = (((r[m][base+q] + s0[base+q]*f0[m]) + s1[base+q]*f1[m]) +
+                        s2[base+q]*f2[m]) + s3[base+q]*f3[m];
+      }
+    }
+
+    v4_store(s0 + base, tb0);
+    v4_store(s1 + base, tb1);
+    v4_store(s2 + base, tb2);
+    v4_store(s3 + base, tb3);
+  }
+
+  return clamped;
+}
+
+
 // fuse elimination for two consecutive chain rows (k and k-1, diag >= 5);
 // return 1 if row k-1's pivot was clamped, 0 otherwise;
 // outlined so diagonal-only and short rows keep a small frame in mj_factorI
@@ -2920,6 +3188,20 @@ int mj_factorI(mjtNum* mat, mjtNum* diaginv, int nv,
     if (diag <= 3) {
       factorIUpdateShort(mat, rowadr, colind, start, diag, invD);
       j--;
+      continue;
+    }
+
+    // fuse four consecutive chain rows when k-1..k-3 form a contiguous parent chain
+    if (diag >= 7 && j >= 3 &&
+        (!index || (index[j-1] == k - 1 && index[j-2] == k - 2 && index[j-3] == k - 3)) &&
+        rownnz[k-1] == diag && colind[end-1] == k - 1 &&
+        rownnz[k-2] == diag - 1 && colind[rowadr[k-1]+diag-2] == k - 2 &&
+        rownnz[k-3] == diag - 2 && colind[rowadr[k-2]+diag-3] == k - 3) {
+      int c = factorIUpdateChain4(mat, diaginv, rowadr, colind, k, diag, invD);
+      if (c >= 0 && clamped < 0) {
+        clamped = c;
+      }
+      j -= 4;
       continue;
     }
 
