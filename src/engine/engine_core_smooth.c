@@ -2966,16 +2966,114 @@ static void solveLD1(mjtNum* restrict x, const mjtNum* qLD, const mjtNum* qLDiag
         }
       }
     }
+    i--;
   }
 
   // x <- D^-1 x
-  for (int i = 0; i < nv; i++) {
+  i = 0;
+  for (; i + 4 <= nv; i += 4) {
+    v4_store(x + i, v4_mul(v4_load(x + i), v4_load(qLDiagInv + i)));
+  }
+  for (; i < nv; i++) {
     x[i] *= qLDiagInv[i];
   }
 
   // x <- L^-1 x
-  for (int i = 0; i < nv; i++) {
-    int d = rownnz[i] - 1;
+  i = 0;
+  while (i < nv) {
+    while (i + 3 < nv && rownnz[i] == 1 && rownnz[i+1] == 1 &&
+           rownnz[i+2] == 1 && rownnz[i+3] == 1) {
+      i += 4;
+    }
+    while (i < nv && rownnz[i] <= 1) {
+      i++;
+    }
+    if (i >= nv) {
+      break;
+    }
+    int nnz = rownnz[i];
+    if (i + 1 < nv && nnz >= 4 && rownnz[i+1] == nnz + 1) {
+      int adr = rowadr[i];
+      int adr1 = rowadr[i+1];
+      if (colind[adr1+nnz-1] == i) {
+        int nob = nnz - 1;
+        const mjtNum* restrict row0 = qLD + adr;
+        const mjtNum* restrict row1 = qLD + adr1;
+        const int* restrict ci = colind + adr;
+
+        // 3-row supernode (i, i+1, i+2)
+        if (i + 2 < nv && rownnz[i+2] == nnz + 2 && colind[rowadr[i+2]+nnz] == i + 1) {
+          const mjtNum* restrict row2 = qLD + rowadr[i+2];
+          mjtNum s0 = 0, s1 = 0, s2 = 0;
+          int j = 0;
+          if (nob >= 4) {
+            int c0 = ci[0];
+            mjtNum4 y0 = ci[3] == c0 + 3
+                ? v4_load(x + c0)
+                : v4_set(x[c0], x[ci[1]], x[ci[2]], x[ci[3]]);
+            mjtNum4 sum0 = v4_mul(v4_load(row0), y0);
+            mjtNum4 sum1 = v4_mul(v4_load(row1), y0);
+            mjtNum4 sum2 = v4_mul(v4_load(row2), y0);
+            for (j = 4; j + 4 <= nob; j += 4) {
+              int c = ci[j];
+              mjtNum4 y = ci[j+3] == c + 3
+                  ? v4_load(x + c)
+                  : v4_set(x[c], x[ci[j+1]], x[ci[j+2]], x[ci[j+3]]);
+              sum0 = v4_add(sum0, v4_mul(v4_load(row0 + j), y));
+              sum1 = v4_add(sum1, v4_mul(v4_load(row1 + j), y));
+              sum2 = v4_add(sum2, v4_mul(v4_load(row2 + j), y));
+            }
+            s0 = v4_sum(sum0);
+            s1 = v4_sum(sum1);
+            s2 = v4_sum(sum2);
+          }
+          for (; j < nob; j++) {
+            mjtNum y = x[ci[j]];
+            s0 += row0[j] * y;
+            s1 += row1[j] * y;
+            s2 += row2[j] * y;
+          }
+          mjtNum xi = (x[i] -= s0);
+          mjtNum xi1 = (x[i+1] = x[i+1] - s1 - row1[nob] * xi);
+          x[i+2] = x[i+2] - s2 - row2[nob] * xi - row2[nob+1] * xi1;
+          i += 3;
+          continue;
+        }
+
+        // 2-row supernode (i, i+1)
+        mjtNum s0 = 0, s1 = 0;
+        int j = 0;
+        if (nob >= 4) {
+          int c0 = ci[0];
+          mjtNum4 y0 = ci[3] == c0 + 3
+              ? v4_load(x + c0)
+              : v4_set(x[c0], x[ci[1]], x[ci[2]], x[ci[3]]);
+          mjtNum4 sum0 = v4_mul(v4_load(row0), y0);
+          mjtNum4 sum1 = v4_mul(v4_load(row1), y0);
+          for (j = 4; j + 4 <= nob; j += 4) {
+            int c = ci[j];
+            mjtNum4 y = ci[j+3] == c + 3
+                ? v4_load(x + c)
+                : v4_set(x[c], x[ci[j+1]], x[ci[j+2]], x[ci[j+3]]);
+            sum0 = v4_add(sum0, v4_mul(v4_load(row0 + j), y));
+            sum1 = v4_add(sum1, v4_mul(v4_load(row1 + j), y));
+          }
+          s0 = v4_sum(sum0);
+          s1 = v4_sum(sum1);
+        }
+        for (; j < nob; j++) {
+          mjtNum y = x[ci[j]];
+          s0 += row0[j] * y;
+          s1 += row1[j] * y;
+        }
+        mjtNum xi = (x[i] -= s0);
+        x[i+1] = x[i+1] - s1 - row1[nob] * xi;
+        i += 2;
+        continue;
+      }
+    }
+
+    int d = nnz - 1;
     if (d > 0) {
       int adr = rowadr[i];
       if (d == 1) {
@@ -2989,6 +3087,7 @@ static void solveLD1(mjtNum* restrict x, const mjtNum* qLD, const mjtNum* qLDiag
         x[i] -= mju_dotSparse(qLD + adr, x, d, colind + adr);
       }
     }
+    i++;
   }
 }
 
