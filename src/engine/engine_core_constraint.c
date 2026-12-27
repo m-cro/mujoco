@@ -357,14 +357,37 @@ void mj_contactParam(const mjModel* m, int* condim, mjtNum* solref, mjtNum* soli
     // condim: max
     *condim = mjMAX(condim1, condim2);
 
-    // reference
-    mj_mixSolRef(solref, solref1, solref2, m->opt.solmix);
+    // mix the solver parameters directly for the default averaging rule
+    if (m->opt.solmix == mjSOLMIX_AVERAGE) {
+      mjtNum r10 = solref1[0], r11 = solref1[1];
+      mjtNum r20 = solref2[0], r21 = solref2[1];
+      if (r10 == r20 && r11 == r21) {
+        solref[0] = r10;
+        solref[1] = r11;
+      } else if (r10 > 0 && r20 > 0) {
+        solref[0] = (r10 + r20) / 2;
+        solref[1] = (r11 + r21) / 2;
+      } else {
+        solref[0] = mju_min(r10, r20);
+        solref[1] = mju_min(r11, r21);
+      }
+      for (int i=0; i < mjNIMP; i++) {
+        mjtNum a = solimp1[i], b = solimp2[i];
+        solimp[i] = (a == b) ? a : (a + b) / 2;
+      }
+    } else {
+      mj_mixSolRef(solref, solref1, solref2, m->opt.solmix);
+      mj_mixSolImp(solimp, solimp1, solimp2, m->opt.solmix);
+    }
 
-    // impedance
-    mj_mixSolImp(solimp, solimp1, solimp2, m->opt.solmix);
-
-    // friction: mix according to fricmix
-    mj_mixFriction(fri, friction1, friction2, m->opt.fricmix);
+    // use the larger friction coefficient on each axis by default
+    if (m->opt.fricmix == mjFRICMIX_MAX) {
+      fri[0] = mju_max(friction1[0], friction2[0]);
+      fri[1] = mju_max(friction1[1], friction2[1]);
+      fri[2] = mju_max(friction1[2], friction2[2]);
+    } else {
+      mj_mixFriction(fri, friction1, friction2, m->opt.fricmix);
+    }
   }
 
   // unpack 5D friction
@@ -2467,8 +2490,48 @@ static mjNOINLINE void instantiateContactSparse(const mjModel* m, mjData* d, int
 
     // different trees (or static/world side): DOF intervals are disjoint and ordered by treeid
     if (t1 != t2) {
-      int n1 = contactSideNnz(m, bid[0]);
-      int n2 = contactSideNnz(m, bid[1]);
+      int b0 = bid[0], b1 = bid[1];
+      int bs0 = m->body_simple[b0], bs1 = m->body_simple[b1];
+      if (con->dim == 1 && (bs0 == 2 || m->body_dofnum[m->body_weldid[b0]] == 0) &&
+          (bs1 == 2 || m->body_dofnum[m->body_weldid[b1]] == 0)) {
+        // only the normal component is needed for frictionless slider contacts
+        int n1 = bs0 == 2 ? m->body_dofnum[b0] : 0;
+        int n2 = bs1 == 2 ? m->body_dofnum[b1] : 0;
+        NV = n1 + n2;
+        int s1 = t1 < t2 ? 0 : n2;
+        int s2 = t2 < t1 ? 0 : n1;
+        const mjtNum* F = con->frame;
+        const mjtNum* cdof_all = d->cdof;
+        if (n1) {
+          int adr = m->body_dofadr[b0];
+          for (int k=0; k < n1; k++) {
+            ind[s1+k] = adr + k;
+            J[s1+k] = -mju_dot3(F, cdof_all + 6*(adr+k) + 3);
+          }
+        }
+        if (n2) {
+          int adr = m->body_dofadr[b1];
+          for (int k=0; k < n2; k++) {
+            ind[s2+k] = adr + k;
+            J[s2+k] = mju_dot3(F, cdof_all + 6*(adr+k) + 3);
+          }
+        }
+        if (!NV) {
+          con->efc_address = -1;
+          con->exclude = 3;
+          continue;
+        }
+        con->efc_address = nefc;
+        d->efc_J_rowadr[nefc] = adr0;
+        d->efc_J_rownnz[nefc] = NV;
+        setContactMeta(d, con, i, nefc, 1, type);
+        nefc++;
+        adr0 += NV;
+        continue;
+      }
+
+      int n1 = contactSideNnz(m, b0);
+      int n2 = contactSideNnz(m, b1);
       NV = n1 + n2;
 
       // place lower-treeid side first so column indices stay ascending
@@ -2477,10 +2540,10 @@ static mjNOINLINE void instantiateContactSparse(const mjModel* m, mjData* d, int
       if (n1) {
         mjtNum Fneg[9];
         negFrame(Fneg, con->frame);
-        writeContactSideSparse(J+s1, ind+s1, NV, n1, bid[0], Fneg, &ctx);
+        writeContactSideSparse(J+s1, ind+s1, NV, n1, b0, Fneg, &ctx);
       }
       if (n2) {
-        writeContactSideSparse(J+s2, ind+s2, NV, n2, bid[1], con->frame, &ctx);
+        writeContactSideSparse(J+s2, ind+s2, NV, n2, b1, con->frame, &ctx);
       }
     }
 
