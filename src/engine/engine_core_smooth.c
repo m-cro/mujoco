@@ -2944,11 +2944,114 @@ int mj_factorI(mjtNum* mat, mjtNum* diaginv, int nv,
 
 
 // single-vector sparse backsubstitution:  x = inv(L'*D*L)*x  (no dof skipping)
+// process 2 or 3 adjacent rows together when they share the same ancestors
 static void solveLD1(mjtNum* restrict x, const mjtNum* qLD, const mjtNum* qLDiagInv, int nv,
                      const int* rownnz, const int* rowadr, const int* colind) {
   // x <- L^-T x
-  for (int i = nv - 1; i >= 0; i--) {
-    int d = rownnz[i] - 1;
+  int i = nv - 1;
+  while (i >= 0) {
+    while (i >= 3 && rownnz[i] == 1 && rownnz[i-1] == 1 &&
+           rownnz[i-2] == 1 && rownnz[i-3] == 1) {
+      i -= 4;
+    }
+    while (i >= 0 && rownnz[i] <= 1) {
+      i--;
+    }
+    if (i < 0) {
+      break;
+    }
+    int nnz = rownnz[i];
+    if (i >= 1 && nnz >= 5) {
+      int adr = rowadr[i];
+      if (rownnz[i-1] == nnz - 1 && colind[adr+nnz-2] == i - 1) {
+        const mjtNum* restrict row0 = qLD + adr;
+        int adr1 = rowadr[i-1];
+        const mjtNum* restrict row1 = qLD + adr1;
+        const int* restrict ci = colind + adr;
+
+        // 3-row supernode (i, i-1, i-2)
+        if (i >= 2 && nnz >= 6 && rownnz[i-2] == nnz - 2 && colind[adr1+nnz-3] == i - 2) {
+          int nob = nnz - 3;
+          const mjtNum* restrict row2 = qLD + rowadr[i-2];
+          mjtNum x0 = x[i];
+          mjtNum x1 = (x[i-1] -= row0[nob+1] * x0);
+          mjtNum x2 = (x[i-2] = x[i-2] - row0[nob] * x0 - row1[nob] * x1);
+          if (x0 || x1 || x2) {
+            int j = 0;
+            if (nob >= 3) {
+              mjtNum4 vx0 = v4_splat(x0), vx1 = v4_splat(x1), vx2 = v4_splat(x2);
+              while (j < nob) {
+                int c = ci[j];
+                if (j + 4 <= nob && ci[j+3] == c + 3) {
+                  mjtNum4 r = v4_load(x + c);
+                  r = v4_sub(r, v4_mul(v4_load(row0 + j), vx0));
+                  r = v4_sub(r, v4_mul(v4_load(row1 + j), vx1));
+                  r = v4_sub(r, v4_mul(v4_load(row2 + j), vx2));
+                  v4_store(x + c, r);
+                  j += 4;
+                } else if (j + 3 <= nob && ci[j+2] == c + 2) {
+                  mjtNum4 r = v4_load3(x + c);
+                  r = v4_sub(r, v4_mul(v4_load3(row0 + j), vx0));
+                  r = v4_sub(r, v4_mul(v4_load3(row1 + j), vx1));
+                  r = v4_sub(r, v4_mul(v4_load3(row2 + j), vx2));
+                  v4_store3(x + c, r);
+                  j += 3;
+                } else {
+                  x[c] = x[c] - row0[j]*x0 - row1[j]*x1 - row2[j]*x2;
+                  j++;
+                }
+              }
+            } else {
+              for (; j < nob; j++) {
+                int c = ci[j];
+                x[c] = x[c] - row0[j]*x0 - row1[j]*x1 - row2[j]*x2;
+              }
+            }
+          }
+          i -= 3;
+          continue;
+        }
+
+        // 2-row supernode (i, i-1)
+        int nob = nnz - 2;
+        mjtNum x0 = x[i];
+        mjtNum x1 = (x[i-1] -= row0[nob] * x0);
+        if (x0 || x1) {
+          int j = 0;
+          if (nob >= 3) {
+            mjtNum4 vx0 = v4_splat(x0), vx1 = v4_splat(x1);
+            while (j < nob) {
+              int c = ci[j];
+              if (j + 4 <= nob && ci[j+3] == c + 3) {
+                mjtNum4 r = v4_load(x + c);
+                r = v4_sub(r, v4_mul(v4_load(row0 + j), vx0));
+                r = v4_sub(r, v4_mul(v4_load(row1 + j), vx1));
+                v4_store(x + c, r);
+                j += 4;
+              } else if (j + 3 <= nob && ci[j+2] == c + 2) {
+                mjtNum4 r = v4_load3(x + c);
+                r = v4_sub(r, v4_mul(v4_load3(row0 + j), vx0));
+                r = v4_sub(r, v4_mul(v4_load3(row1 + j), vx1));
+                v4_store3(x + c, r);
+                j += 3;
+              } else {
+                x[c] = x[c] - row0[j]*x0 - row1[j]*x1;
+                j++;
+              }
+            }
+          } else {
+            for (; j < nob; j++) {
+              int c = ci[j];
+              x[c] = x[c] - row0[j]*x0 - row1[j]*x1;
+            }
+          }
+        }
+        i -= 2;
+        continue;
+      }
+    }
+
+    int d = nnz - 1;
     if (d > 0) {
       mjtNum x_i = x[i];
       if (x_i) {
