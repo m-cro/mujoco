@@ -975,44 +975,55 @@ mjtNum mj_spoolChainArc(mjtNum wind, const mjtNum anchor[2], const mjtNum entry[
 }
 
 
-// dot product of 3D point translation Jacobian at cdof with unit direction dir
-static inline mjtNum jacDotDir(const mjtNum cdof[6], const mjtNum off[3], const mjtNum dir[3]) {
-  mjtNum cross[3];
-  mji_cross(cross, cdof, off);
-
-  // keep sequential accumulation order matching mju_mulMatTVec for bit-exactness
-  mjtNum val = 0;
-  val += (cdof[3] + cross[0])*dir[0];
-  val += (cdof[4] + cross[1])*dir[1];
-  val += (cdof[5] + cross[2])*dir[2];
-  return val;
-}
-
-
-// walk dof chain *da_ptr descending while > limit, projecting cdof onto dir into out;
-// ten_J_colind is a sorted superset of every segment's non-common dof chain so a single cursor
-// ci suffices (unindexed dofs are silently skipped, matching mju_combineSparseInc)
+// walk the ancestor chain in reverse column order and add this segment to the tendon row
+// skip columns belonging only to other segments
 static inline int tendonWalkChain(const mjModel* m, const mjData* d, int adr,
                                   int* da_ptr, int limit, int ci,
-                                  const mjtNum off[3], const mjtNum dir[3],
-                                  mjtNum inv_div, mjtNum* restrict out) {
+                                  const mjtNum tau[3], const mjtNum dir[3],
+                                  mjtNum* restrict out) {
   const int* restrict dof_parent = m->dof_parentid;
   const int* restrict colind = m->ten_J_colind + adr;
   const mjtNum* restrict cdof_base = d->cdof;
-  int unit = (inv_div == 1);  // skip multiply on no-pulley tendons
+  mjtNum t0 = tau[0], t1 = tau[1], t2 = tau[2];
+  mjtNum d0 = dir[0], d1 = dir[1], d2 = dir[2];
   int da = *da_ptr;
   while (da > limit) {
+    // fast path: 4-DOF contiguous chain matching colind descending
+    if (ci >= 3 && da - 3 > limit && colind[ci] == da && colind[ci-3] == da - 3 &&
+        dof_parent[da] == da - 1 && dof_parent[da-1] == da - 2 &&
+        dof_parent[da-2] == da - 3) {
+      const mjtNum* c0 = cdof_base + 6*da;
+      const mjtNum* c1 = c0 - 6;
+      const mjtNum* c2 = c0 - 12;
+      const mjtNum* c3 = c0 - 18;
+      mjtNum v0 = (c0[0]*t0 + c0[1]*t1 + c0[2]*t2) + (c0[3]*d0 + c0[4]*d1 + c0[5]*d2);
+      mjtNum v1 = (c1[0]*t0 + c1[1]*t1 + c1[2]*t2) + (c1[3]*d0 + c1[4]*d1 + c1[5]*d2);
+      mjtNum v2 = (c2[0]*t0 + c2[1]*t1 + c2[2]*t2) + (c2[3]*d0 + c2[4]*d1 + c2[5]*d2);
+      mjtNum v3 = (c3[0]*t0 + c3[1]*t1 + c3[2]*t2) + (c3[3]*d0 + c3[4]*d1 + c3[5]*d2);
+      out[ci]   += v0;
+      out[ci-1] += v1;
+      out[ci-2] += v2;
+      out[ci-3] += v3;
+      ci -= 4;
+      da = dof_parent[da-3];
+      continue;
+    }
+
     int cur = da;
     da = dof_parent[cur];
-    while (ci >= 0 && colind[ci] > cur) {
-      ci--;
+    if (ci >= 0 && colind[ci] > cur) {
+      do {
+        ci--;
+      } while (ci >= 0 && colind[ci] > cur);
     }
     if (ci < 0) {
       return -1;
     }
     if (colind[ci] == cur) {
-      mjtNum val = jacDotDir(cdof_base + 6*cur, off, dir);
-      out[ci--] += unit ? val : inv_div*val;
+      const mjtNum* cdof = cdof_base + 6*cur;
+      mjtNum val = (cdof[0]*t0 + cdof[1]*t1 + cdof[2]*t2) +
+                   (cdof[3]*d0 + cdof[4]*d1 + cdof[5]*d2);
+      out[ci--] += val;
     }
   }
   *da_ptr = da;
@@ -1035,27 +1046,36 @@ static void tendonSegment(const mjModel* m, const mjData* d, int i, int b0, int 
     return;
   }
 
-  // point-to-subtree-CoM offsets and negated direction for body b0
-  mjtNum off0[3] = {0, 0, 0}, off1[3] = {0, 0, 0};
+  // apply the pulley divisor before computing the moments at the endpoints
+  mjtNum dpos[3] = {dir[0], dir[1], dir[2]};
+  if (inv_div != 1) {
+    dpos[0] *= inv_div;
+    dpos[1] *= inv_div;
+    dpos[2] *= inv_div;
+  }
+  mjtNum dneg[3] = {-dpos[0], -dpos[1], -dpos[2]};
+  mjtNum tau0[3] = {0, 0, 0}, tau1[3] = {0, 0, 0};
   if (da0 >= 0) {
+    mjtNum off0[3];
     mju_sub3(off0, p0, d->subtree_com + 3*m->body_rootid[b0]);
+    mji_cross(tau0, off0, dneg);
   }
   if (da1 >= 0) {
+    mjtNum off1[3];
     mju_sub3(off1, p1, d->subtree_com + 3*m->body_rootid[b1]);
+    mji_cross(tau1, off1, dpos);
   }
-  mjtNum dpos[3] = {dir[0], dir[1], dir[2]};
-  mjtNum dneg[3] = {-dir[0], -dir[1], -dir[2]};
 
   // alternate stepping da1 and da0 down to their lowest common ancestor in globally descending
   // dof order (shared ancestor dofs cancel and need no updates)
   int adr = m->ten_J_rowadr[i];
   int ci = nnz - 1;
   while (da0 != da1) {
-    ci = tendonWalkChain(m, d, adr, &da1, da0, ci, off1, dpos, inv_div, out);
+    ci = tendonWalkChain(m, d, adr, &da1, da0, ci, tau1, dpos, out);
     if (ci < 0) {
       return;
     }
-    ci = tendonWalkChain(m, d, adr, &da0, da1, ci, off0, dneg, inv_div, out);
+    ci = tendonWalkChain(m, d, adr, &da0, da1, ci, tau0, dneg, out);
     if (ci < 0) {
       return;
     }
