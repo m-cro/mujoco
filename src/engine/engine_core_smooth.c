@@ -2519,37 +2519,79 @@ void mj_crb(const mjModel* m, mjData* d) {
     }
   }
 
-  // clear M
-  if (!sleep_filter) {
-    mju_zero(M, m->nC);
-  } else {
+  // clear M only under sleep filtering (unfiltered pass overwrites every slot)
+  if (sleep_filter) {
     mju_zeroSparse(M, rownnz, rowadr, dof_awake_ind, nv);
   }
 
   // dense forward pass over dofs
-  for (int v=0; v < nv; v++) {
+  for (int v=0; v < nv; ) {
     int i = sleep_filter ? dof_awake_ind[v] : v;
 
     // simple dof: fixed diagonal inertia
     int adr = rowadr[i];
     if (dof_simplenum[i]) {
       M[adr] = dof_M0[i];
+      v++;
+      continue;
+    }
+
+    // 4-DOF contiguous chain block: load ancestor cdof once across 4 consecutive rows
+    if (!sleep_filter && v + 3 < nv &&
+        !dof_simplenum[v+1] && !dof_simplenum[v+2] && !dof_simplenum[v+3] &&
+        dof_parentid[v+1] == v && dof_parentid[v+2] == v+1 && dof_parentid[v+3] == v+2) {
+      mjtNum buf0[6], buf1[6], buf2[6], buf3[6];
+      mju_mulInertVec(buf0, crb+10*dof_bodyid[v+0], cdof+6*(v+0));
+      mju_mulInertVec(buf1, crb+10*dof_bodyid[v+1], cdof+6*(v+1));
+      mju_mulInertVec(buf2, crb+10*dof_bodyid[v+2], cdof+6*(v+2));
+      mju_mulInertVec(buf3, crb+10*dof_bodyid[v+3], cdof+6*(v+3));
+      int m0 = rowadr[v+0] + rownnz[v+0] - 1;
+      int m1 = rowadr[v+1] + rownnz[v+1] - 1;
+      int m2 = rowadr[v+2] + rownnz[v+2] - 1;
+      int m3 = rowadr[v+3] + rownnz[v+3] - 1;
+      const mjtNum* c0 = cdof + 6*(v+0);
+      const mjtNum* c1 = c0 + 6;
+      const mjtNum* c2 = c0 + 12;
+      const mjtNum* c3 = c0 + 18;
+      mjtNum arm0 = dof_armature[v+0] + mj_actuatorArmature(m, mjOBJ_JOINT, m->dof_jntid[v+0]);
+      mjtNum arm1 = dof_armature[v+1] + mj_actuatorArmature(m, mjOBJ_JOINT, m->dof_jntid[v+1]);
+      mjtNum arm2 = dof_armature[v+2] + mj_actuatorArmature(m, mjOBJ_JOINT, m->dof_jntid[v+2]);
+      mjtNum arm3 = dof_armature[v+3] + mj_actuatorArmature(m, mjOBJ_JOINT, m->dof_jntid[v+3]);
+      M[m3--] = arm3 + mju_dot(c3, buf3, 6);
+      M[m3--] = mju_dot(c2, buf3, 6);
+      M[m3--] = mju_dot(c1, buf3, 6);
+      M[m3--] = mju_dot(c0, buf3, 6);
+      M[m2--] = arm2 + mju_dot(c2, buf2, 6);
+      M[m2--] = mju_dot(c1, buf2, 6);
+      M[m2--] = mju_dot(c0, buf2, 6);
+      M[m1--] = arm1 + mju_dot(c1, buf1, 6);
+      M[m1--] = mju_dot(c0, buf1, 6);
+      M[m0--] = arm0 + mju_dot(c0, buf0, 6);
+      for (int j=dof_parentid[v]; j >= 0; j = dof_parentid[j]) {
+        const mjtNum* cj = cdof + 6*j;
+        M[m0--] = mju_dot(cj, buf0, 6);
+        M[m1--] = mju_dot(cj, buf1, 6);
+        M[m2--] = mju_dot(cj, buf2, 6);
+        M[m3--] = mju_dot(cj, buf3, 6);
+      }
+      v += 4;
       continue;
     }
 
     // init M(i,i) with armature inertia
     int Madr_ij = adr + rownnz[i] - 1;
-    M[Madr_ij] = dof_armature[i] + mj_actuatorArmature(m, mjOBJ_JOINT, m->dof_jntid[i]);
+    mjtNum arm = dof_armature[i] + mj_actuatorArmature(m, mjOBJ_JOINT, m->dof_jntid[i]);
 
     // precompute buf = crb_body_i * cdof_i
     mjtNum buf[6];
     mju_mulInertVec(buf, crb+10*dof_bodyid[i], cdof+6*i);
 
-    // sparse backward pass over ancestors
-    for (int j=i; j >= 0; j = dof_parentid[j]) {
-      // M(i,j) += cdof_j * (crb_body_i * cdof_i)
-      M[Madr_ij--] += mju_dot(cdof+6*j, buf, 6);
+    // sparse backward pass over ancestors (diagonal carries armature)
+    M[Madr_ij--] = arm + mju_dot(cdof+6*i, buf, 6);
+    for (int j=dof_parentid[i]; j >= 0; j = dof_parentid[j]) {
+      M[Madr_ij--] = mju_dot(cdof+6*j, buf, 6);
     }
+    v++;
   }
 }
 
